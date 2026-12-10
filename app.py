@@ -1,21 +1,14 @@
+import io
 import time
-import queue
-import threading
 import wave
-from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import soundfile as sf
 import streamlit as st
-
-try:
-    import sounddevice as sd
-    SD_AVAILABLE = True
-except Exception:
-    SD_AVAILABLE = False
 
 try:
     from faster_whisper import WhisperModel
@@ -29,7 +22,6 @@ try:
 except Exception:
     JIWER_AVAILABLE = False
 
-
 # PAGE CONFIG
 
 st.set_page_config(
@@ -38,7 +30,7 @@ st.set_page_config(
     layout="wide"
 )
 
-# CONFIGURATION (FROM main.ipynb)
+# CONFIGURATION
 
 MODEL_SIZE = "tiny"
 LANGUAGE = "en"
@@ -51,7 +43,7 @@ UPDATE_EVERY_SECONDS = 2
 DEVICE = "cpu"
 COMPUTE_TYPE = "int8"
 
-# CUSTOM CSS (MATCHING REFERENCE app.py)
+# CUSTOM CSS
 
 st.markdown("""
 <style>
@@ -154,7 +146,7 @@ div[data-testid="stMetric"] {
 </style>
 """, unsafe_allow_html=True)
 
-# MODEL LOADER (CACHED)
+# MODEL LOADER & AUDIO RESAMPLER
 
 @st.cache_resource
 def load_whisper_model(model_size=MODEL_SIZE, device=DEVICE, compute_type=COMPUTE_TYPE):
@@ -162,178 +154,41 @@ def load_whisper_model(model_size=MODEL_SIZE, device=DEVICE, compute_type=COMPUT
         return None
     return WhisperModel(model_size, device=device, compute_type=compute_type)
 
-# THREAD-SAFE STREAMING STATE MANAGER
+def prepare_audio_16k_mono(audio_bytes: bytes) -> np.ndarray:
+    """Decode browser audio bytes into 16 kHz mono float32 numpy array."""
+    data, orig_sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+    if data.ndim > 1:
+        data = np.mean(data, axis=1)
+    if orig_sr != SAMPLE_RATE and len(data) > 0:
+        duration = len(data) / orig_sr
+        target_length = int(duration * SAMPLE_RATE)
+        data = np.interp(
+            np.linspace(0.0, duration, target_length, endpoint=False),
+            np.linspace(0.0, duration, len(data), endpoint=False),
+            data
+        ).astype(np.float32)
+    return data.astype(np.float32)
 
-class LiveTranscriberState:
-    def __init__(self):
-        self.audio_queue = queue.Queue()
-        self.audio_buffer = deque()
-        self.buffer_lock = threading.Lock()
+def array_to_wav_bytes(audio: np.ndarray) -> bytes:
+    """Convert float32 mono array to 16-bit PCM WAV bytes."""
+    audio_int16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(audio_int16.tobytes())
+    return buf.getvalue()
 
-        self.recording = False
-        self.audio_stream = None
-        self.worker_thread = None
-        self.stop_event = threading.Event()
-
-        self.latest_latency = None
-        self.latest_transcript = ""
-        self.detected_language = LANGUAGE
-        self.status_message = "Ready"
-        self.recorded_audio_parts = []
-        self.latency_history = []
-
-    def audio_callback(self, indata, frames, time_info, status):
-        if status:
-            pass
-        self.audio_queue.put(indata[:, 0].copy())
-
-    def audio_worker(self, model, language, window_seconds, update_every_seconds):
-        samples_per_window = int(window_seconds * SAMPLE_RATE)
-        last_inference_time = 0.0
-
-        while not self.stop_event.is_set():
-            try:
-                block = self.audio_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-
-            with self.buffer_lock:
-                self.audio_buffer.append(block)
-                self.recorded_audio_parts.append(block.copy())
-
-                current_samples = sum(len(x) for x in self.audio_buffer)
-                while current_samples > samples_per_window:
-                    excess = current_samples - samples_per_window
-                    first = self.audio_buffer[0]
-                    if len(first) <= excess:
-                        self.audio_buffer.popleft()
-                        current_samples -= len(first)
-                    else:
-                        self.audio_buffer[0] = first[excess:]
-                        current_samples -= excess
-
-                now = time.time()
-                if current_samples < int(1.5 * SAMPLE_RATE):
-                    continue
-                if now - last_inference_time < update_every_seconds:
-                    continue
-
-                audio_window = np.concatenate(list(self.audio_buffer)).astype(np.float32)
-
-            last_inference_time = now
-            inference_start = time.time()
-
-            try:
-                segments, info = model.transcribe(
-                    audio_window,
-                    language=language,
-                    beam_size=1,
-                    vad_filter=True,
-                    condition_on_previous_text=False
-                )
-                new_text = " ".join(segment.text.strip() for segment in segments).strip()
-                inference_seconds = time.time() - inference_start
-
-                if new_text:
-                    self.latest_transcript = new_text
-                    self.latest_latency = inference_seconds
-                    self.detected_language = info.language
-                    self.latency_history.append(inference_seconds)
-                    self.status_message = f"Listening | Detected language: {info.language}"
-
-            except Exception as exc:
-                self.status_message = f"Recognition error: {exc}"
-
-    def start(self, model, language=LANGUAGE, window_seconds=WINDOW_SECONDS, update_every_seconds=UPDATE_EVERY_SECONDS):
-        if self.recording:
-            return
-
-        while not self.audio_queue.empty():
-            try:
-                self.audio_queue.get_nowait()
-            except queue.Empty:
-                break
-
-        with self.buffer_lock:
-            self.audio_buffer.clear()
-            self.recorded_audio_parts.clear()
-
-        self.latest_transcript = ""
-        self.latest_latency = None
-        self.latency_history = []
-        self.stop_event.clear()
-
-        try:
-            self.audio_stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="float32",
-                blocksize=int(0.25 * SAMPLE_RATE),
-                callback=self.audio_callback
-            )
-            self.audio_stream.start()
-
-            self.recording = True
-            self.worker_thread = threading.Thread(
-                target=self.audio_worker,
-                args=(model, language, window_seconds, update_every_seconds),
-                daemon=True
-            )
-            self.worker_thread.start()
-            self.status_message = "Listening — speak into your microphone."
-
-        except Exception as exc:
-            self.recording = False
-            self.status_message = f"Could not start microphone: {exc}"
-
-    def stop(self):
-        if not self.recording:
-            return
-
-        self.recording = False
-        self.stop_event.set()
-
-        if self.audio_stream is not None:
-            self.audio_stream.stop()
-            self.audio_stream.close()
-            self.audio_stream = None
-
-        if self.worker_thread is not None:
-            self.worker_thread.join(timeout=3)
-
-        self.status_message = "Stopped."
-
-    def save_files(self):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        transcript_path = Path(f"lecture_transcript_{timestamp}.txt")
-        wav_path = Path(f"lecture_recording_{timestamp}.wav")
-
-        transcript_path.write_text(self.latest_transcript, encoding="utf-8")
-
-        with self.buffer_lock:
-            if self.recorded_audio_parts:
-                audio = np.concatenate(self.recorded_audio_parts)
-            else:
-                audio = np.array([], dtype=np.float32)
-
-        saved_wav = None
-        if len(audio):
-            audio_int16 = np.clip(audio, -1.0, 1.0)
-            audio_int16 = (audio_int16 * 32767).astype(np.int16)
-
-            with wave.open(str(wav_path), "wb") as wav_file:
-                wav_file.setnchannels(CHANNELS)
-                wav_file.setsampwidth(2)
-                wav_file.setframerate(SAMPLE_RATE)
-                wav_file.writeframes(audio_int16.tobytes())
-            saved_wav = str(wav_path.resolve())
-
-        return str(transcript_path.resolve()), saved_wav
-
-if "transcriber" not in st.session_state:
-    st.session_state["transcriber"] = LiveTranscriberState()
-
-transcriber: LiveTranscriberState = st.session_state["transcriber"]
+# Initialize session state
+if "latest_transcript" not in st.session_state:
+    st.session_state["latest_transcript"] = ""
+if "latest_latency" not in st.session_state:
+    st.session_state["latest_latency"] = None
+if "status_message" not in st.session_state:
+    st.session_state["status_message"] = "Ready — record from your browser microphone or upload audio."
+if "last_audio_bytes" not in st.session_state:
+    st.session_state["last_audio_bytes"] = None
 
 # SIDEBAR
 
@@ -402,7 +257,7 @@ if menu == "🏠 Home":
 
     with center:
         st.image(
-            "https://images.unsplash.com/photo-1590602847861-f357a9332bbc",
+            "https://www.cti.com/wp-content/uploads/2019/08/iStock_000021440848Large.jpg",
             width=800
         )
 
@@ -418,10 +273,9 @@ if menu == "🏠 Home":
 
     <h3>📌 About This Project</h3>
 
-    LectureWhisper AI is a real-time Automatic Speech Recognition (ASR) web application powered by 
-    <b>Faster-Whisper</b> and <b>SoundDevice</b>. It captures live microphone audio in 16 kHz mono blocks, 
-    maintains a rolling sliding window buffer, and performs low-latency CPU inference with Voice Activity 
-    Detection (VAD) filtering.
+    LectureWhisper AI is an Automatic Speech Recognition (ASR) web application powered by 
+    <b>Faster-Whisper</b>. It captures browser microphone audio, resamples it to 16 kHz mono, 
+    and performs low-latency CPU inference with Voice Activity Detection (VAD) filtering.
 
     </div>
     <br>
@@ -434,7 +288,7 @@ if menu == "🏠 Home":
 
     <h3>⚙️ Core Architecture & Parameters</h3>
     • <b>Acoustic Model:</b> Faster-Whisper (<code>tiny</code>, <code>int8</code> quantization on CPU)<br>
-    • <b>Audio Stream:</b> 16,000 Hz sample rate, 1 channel (mono), <code>float32</code>, 0.25s blocksize<br>
+    • <b>Audio Stream:</b> 16,000 Hz sample rate, 1 channel (mono), <code>float32</code><br>
     • <b>Sliding Window:</b> 8-second rolling context updated every 2 seconds<br>
     • <b>Evaluation Metric:</b> Word Error Rate (WER) via <code>jiwer</code>
 
@@ -451,9 +305,25 @@ if menu == "🏠 Home":
     1. <b>Audio & Pipeline Config</b> — Inspects streaming parameters, quantization specs, and signal framing.<br><br>
     2. <b>Rolling Window Buffer</b> — Visualizes how the 8-second deque buffer trims excess samples and triggers VAD.<br><br>
     3. <b>WER Evaluation</b> — Computes Word Error Rate (WER) against reference lecture transcripts.<br><br>
-    4. <b>Live Transcription Demo</b> — Records live microphone audio, transcribes in real time, and exports <code>.txt</code> and <code>.wav</code> files.
+    4. <b>Live Transcription Demo</b> — Records browser microphone audio or uploads clips, transcribes with Whisper, and downloads <code>.txt</code> and <code>.wav</code> files.
 
     </div>
+
+    <div style='
+        background-color:#111827;
+        padding:20px;
+        border-radius:15px;
+        color:white;
+    '>
+    
+    <h3>👥Project Team</h3>
+        Group 9 - LC01<br>
+        1. Samuel Christoff      - 2802403706<br>
+        2. Jovin Prasetia Willim - 2802398100<br>
+        3. Kevin Richie Jan      - 2802415763
+
+    </div>
+
     <br>
     """, unsafe_allow_html=True)
 
@@ -475,7 +345,7 @@ elif menu == "📊 Step 1: Audio & Pipeline Config":
     '>
 
     Real-time speech recognition requires balancing transcription accuracy against inference latency. 
-    By capturing 16 kHz mono audio in 250 ms chunks (4,000 samples per callback) and running an <code>int8</code>-quantized 
+    By processing 16 kHz mono audio in 250 ms chunks (4,000 samples per callback) and running an <code>int8</code>-quantized 
     Whisper Tiny model on CPU with <code>beam_size=1</code>, the pipeline achieves sub-second inference cycles suitable 
     for live classroom lectures.
 
@@ -562,7 +432,7 @@ elif menu == "🧹 Step 2: Rolling Window Buffer":
         color:white;
     '>
 
-    Instead of waiting until the end of a lecture to transcribe, the worker thread maintains a thread-safe 
+    Instead of waiting until the end of a lecture to transcribe, the worker maintains a 
     <code>collections.deque</code> capped at <code>128,000</code> samples (8 seconds). Before passing audio to 
     <code>model.transcribe()</code>, the pipeline applies:
 
@@ -603,21 +473,21 @@ elif menu == "🧹 Step 2: Rolling Window Buffer":
         with tab2:
             pipeline_df = pd.DataFrame({
                 "Stage": [
-                    "1. SoundDevice Callback",
+                    "1. Audio Capture",
                     "2. Thread-Safe Deque",
                     "3. Buffer Cap Enforcement",
                     "4. VAD Filtering",
                     "5. Greedy Decoding"
                 ],
                 "Setting / Method": [
-                    "blocksize=4000, dtype='float32'",
+                    "16,000 Hz mono float32",
                     "queue.Queue -> deque() under threading.Lock",
                     "Trim excess > 128,000 samples (8s)",
                     "vad_filter=True",
                     "beam_size=1, condition_on_previous_text=False"
                 ],
                 "Purpose": [
-                    "Non-blocking low-latency microphone capture",
+                    "Standardizes sample rate for Whisper acoustic encoder",
                     "Prevents race conditions between audio & UI threads",
                     "Bounds memory and keeps inference latency constant",
                     "Skips silent pauses to avoid Whisper repetition",
@@ -656,7 +526,7 @@ elif menu == "🌡️ Step 3: WER Evaluation":
     with col2:
         recognized_text = st.text_area(
             "Recognized Transcript (Model Output)",
-            value=transcriber.latest_transcript if transcriber.latest_transcript else "good morning everyone welcome to the lecture",
+            value=st.session_state["latest_transcript"] if st.session_state["latest_transcript"] else "good morning everyone welcome to the lecture",
             height=130
         )
 
@@ -686,7 +556,7 @@ elif menu == "🌡️ Step 3: WER Evaluation":
             ax.set_title("Transcription Accuracy vs. Error Rate")
             st.pyplot(fig)
 
-# STEP 4: LIVE TRANSCRIPTION DEMO
+# STEP 4: LIVE TRANSCRIPTION DEMO (BROWSER-COMPATIBLE)
 
 elif menu == "🎙️ Step 4: Live Transcription Demo":
 
@@ -694,51 +564,67 @@ elif menu == "🎙️ Step 4: Live Transcription Demo":
     st.title("🎙️ Live Lecture Transcription Demo")
 
     st.write("""
-    Start your microphone to stream audio into **Faster-Whisper** and watch the rolling transcript update every 2 seconds.
+    Record directly using your browser microphone below (or upload a lecture audio clip) to transcribe with **Faster-Whisper**.
     """)
 
-    # Optional runtime overrides in an expander
     with st.expander("⚙️ Audio & Model Settings", expanded=False):
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         with c1:
             selected_lang = st.selectbox("Language", ["en", "id", "auto"], index=0)
             lang_arg = None if selected_lang == "auto" else selected_lang
         with c2:
-            win_sec = st.slider("Rolling Window (seconds)", 4, 15, WINDOW_SECONDS)
-        with c3:
-            upd_sec = st.slider("Update Interval (seconds)", 1, 5, UPDATE_EVERY_SECONDS)
+            append_mode = st.checkbox("Append new recordings to existing transcript", value=True)
 
-    # Control Buttons (matching notebook Start / Stop / Save)
-    btn_col1, btn_col2, btn_col3 = st.columns(3)
+    tab_mic, tab_upload = st.tabs(["🎙️ Browser Microphone", "📁 Upload Audio File"])
 
-    with btn_col1:
-        if st.button("🎙️ Start Listening", disabled=transcriber.recording):
-            if not SD_AVAILABLE or not WHISPER_AVAILABLE:
-                st.error("Ensure `sounddevice` and `faster-whisper` are installed in your environment.")
-            else:
-                with st.spinner(f"Loading Whisper '{MODEL_SIZE}' model..."):
+    audio_source_bytes = None
+
+    with tab_mic:
+        recorded_audio = st.audio_input("Click the microphone icon to start and stop speaking")
+        if recorded_audio is not None:
+            audio_source_bytes = recorded_audio.getvalue()
+
+    with tab_upload:
+        uploaded_audio = st.file_uploader("Upload a WAV, MP3, or OGG audio file", type=["wav", "mp3", "ogg", "flac"])
+        if uploaded_audio is not None:
+            audio_source_bytes = uploaded_audio.getvalue()
+
+    if st.button("🚀 Transcribe Audio"):
+        if audio_source_bytes is None:
+            st.warning("Please record audio with the microphone or upload an audio file first.")
+        elif not WHISPER_AVAILABLE:
+            st.error("`faster-whisper` is not installed in this environment.")
+        else:
+            with st.spinner(f"Running Faster-Whisper ({MODEL_SIZE}) inference..."):
+                try:
+                    audio_array = prepare_audio_16k_mono(audio_source_bytes)
                     whisper_model = load_whisper_model()
-                transcriber.start(
-                    model=whisper_model,
-                    language=lang_arg,
-                    window_seconds=win_sec,
-                    update_every_seconds=upd_sec
-                )
-                st.rerun()
 
-    with btn_col2:
-        if st.button("⏹️ Stop", disabled=not transcriber.recording):
-            transcriber.stop()
-            st.rerun()
+                    inference_start = time.time()
+                    segments, info = whisper_model.transcribe(
+                        audio_array,
+                        language=lang_arg,
+                        beam_size=1,
+                        vad_filter=True,
+                        condition_on_previous_text=False
+                    )
+                    new_text = " ".join(segment.text.strip() for segment in segments).strip()
+                    inference_seconds = time.time() - inference_start
 
-    with btn_col3:
-        if st.button("💾 Save Transcript & WAV", disabled=(not transcriber.latest_transcript and not transcriber.recorded_audio_parts)):
-            txt_file, wav_file = transcriber.save_files()
-            st.success(f"Transcript saved to: `{txt_file}`")
-            if wav_file:
-                st.info(f"Audio saved to: `{wav_file}`")
-            else:
-                st.warning("No audio was captured.")
+                    st.session_state["latest_latency"] = inference_seconds
+                    st.session_state["last_audio_bytes"] = array_to_wav_bytes(audio_array)
+                    st.session_state["status_message"] = f"Completed | Detected language: {info.language}"
+
+                    if new_text:
+                        if append_mode and st.session_state["latest_transcript"]:
+                            st.session_state["latest_transcript"] += " " + new_text
+                        else:
+                            st.session_state["latest_transcript"] = new_text
+                    else:
+                        st.info("No speech detected in the audio clip (filtered by VAD).")
+
+                except Exception as exc:
+                    st.session_state["status_message"] = f"Recognition error: {exc}"
 
     st.write("")
 
@@ -749,14 +635,18 @@ elif menu == "🎙️ Step 4: Live Transcription Demo":
         st.markdown(
             f"""
             <div class="status-box">
-                <b>Status:</b> {transcriber.status_message}
+                <b>Status:</b> {st.session_state["status_message"]}
             </div>
             """,
             unsafe_allow_html=True
         )
 
     with stat_col2:
-        latency_str = f"{transcriber.latest_latency:.2f} seconds" if transcriber.latest_latency is not None else "—"
+        latency_str = (
+            f"{st.session_state['latest_latency']:.2f} seconds"
+            if st.session_state["latest_latency"] is not None
+            else "—"
+        )
         st.markdown(
             f"""
             <div class="status-box">
@@ -767,23 +657,39 @@ elif menu == "🎙️ Step 4: Live Transcription Demo":
         )
 
     # Live Transcript Output
-    st.text_area(
+    transcript_text = st.text_area(
         "Live Transcript",
-        value=transcriber.latest_transcript,
+        value=st.session_state["latest_transcript"],
         height=300,
         placeholder="Your live lecture transcription will appear here..."
     )
+    st.session_state["latest_transcript"] = transcript_text
 
-    # Download buttons for browser convenience
-    if transcriber.latest_transcript:
-        st.download_button(
-            label="⬇️ Download Transcript (.txt)",
-            data=transcriber.latest_transcript,
-            file_name=f"lecture_transcript_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
-            mime="text/plain"
-        )
+    # Action & Download Buttons
+    dl_col1, dl_col2, dl_col3 = st.columns(3)
 
-    # Auto-refresh loop while recording so Streamlit pulls updates from the background thread
-    if transcriber.recording:
-        time.sleep(1.0)
-        st.rerun()
+    with dl_col1:
+        if st.session_state["latest_transcript"]:
+            st.download_button(
+                label="⬇️ Download Transcript (.txt)",
+                data=st.session_state["latest_transcript"],
+                file_name=f"lecture_transcript_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+                mime="text/plain"
+            )
+
+    with dl_col2:
+        if st.session_state["last_audio_bytes"]:
+            st.download_button(
+                label="⬇️ Download Audio (16kHz .wav)",
+                data=st.session_state["last_audio_bytes"],
+                file_name=f"lecture_recording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wav",
+                mime="audio/wav"
+            )
+
+    with dl_col3:
+        if st.button("🗑️ Clear Transcript"):
+            st.session_state["latest_transcript"] = ""
+            st.session_state["latest_latency"] = None
+            st.session_state["last_audio_bytes"] = None
+            st.session_state["status_message"] = "Cleared."
+            st.rerun()
