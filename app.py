@@ -308,7 +308,7 @@ if menu == "🏠 Home":
     4. <b>Live Transcription Demo</b> — Records browser microphone audio or uploads clips, transcribes with Whisper, and downloads <code>.txt</code> and <code>.wav</code> files.
 
     </div>
-
+    <br>
     <div style='
         background-color:#111827;
         padding:20px;
